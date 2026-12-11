@@ -12,7 +12,7 @@ pub const DIALOGS_KEY: &str = "open_save_dialogs";
 /// Settings that name a program rustyfiles starts, or a file or folder it loads from wherever the value points: a settings file from
 /// someone else must not change them without the user saying so (a private security report: an imported file set the Git program,
 /// which runs as soon as a Git folder is browsed). [`changed_programs`] finds them in a file; the import asks first.
-pub const PROGRAM_KEYS: &[&str] = &["git_path", "ide_path", "terminal_path", "text_editor_path", "open_rules", "toolbar_commands", "app_icon", "theme_folder"];
+pub const PROGRAM_KEYS: &[&str] = &["git_path", "ide_path", "terminal_path", "text_editor_path", "quicklook_next_path", "open_rules", "toolbar_commands", "app_icon", "theme_folder"];
 
 /// What this PC keeps to itself: the history of searches and of the folders open, the sessions, the folders apps' dialogs start in,
 /// the weather city, and Ferry's name and inbox. Left out of an export (a private security report: an exported file shared with others
@@ -141,6 +141,7 @@ pub fn apply_import(text: String, dialogs: Option<bool>, take_programs: bool, cx
                 // (the profile goes with its terminal)
                 s.terminal_profile = old.terminal_profile.clone();
                 s.text_editor_path = old.text_editor_path.clone();
+                s.quicklook_next_path = old.quicklook_next_path.clone();
                 s.open_rules = old.open_rules.clone();
                 s.toolbar_commands = old.toolbar_commands.clone();
                 s.app_icon = old.app_icon.clone();
@@ -168,6 +169,13 @@ mod tests {
         assert!(!back.contains("theirs"));
         assert_eq!(from_portable("%USERPROFILE%x", r"C:\Users\Me"), "%USERPROFILE%x", "only as a whole path part");
         assert_eq!(from_portable(r"%USERPROFILE%\Docs", r"C:\Users\Me"), r"C:\Users\Me\Docs");
+    }
+
+    #[test]
+    fn a_different_next_executable_requires_import_confirmation() {
+        let current = toml::Table::new();
+        let imported: toml::Table = toml::from_str(r"quicklook_next_path = 'C:\Next\App\QuickLook.Next.App.exe'").unwrap();
+        assert_eq!(changed_programs(&imported, &current), ["quicklook_next_path"]);
     }
 
     #[test]

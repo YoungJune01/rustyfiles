@@ -782,6 +782,13 @@ fn is_default_preview_height(h: &f32) -> bool {
     *h == rf_core::previewpane::BOTTOM_DEFAULT_H
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SpacePreviewer {
+    DirectLook,
+    QuickLook,
+    QuickLookNext,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -1404,6 +1411,9 @@ pub struct Settings {
     pub directlook_enabled: bool,
     /// Space hands the file to QuickLook (QL-Win) instead of DirectLook (`quicklook`).
     pub space_quicklook: bool,
+    /// QuickLook Next uses a separate protocol and starts from the chosen portable executable.
+    pub space_quicklook_next: bool,
+    pub quicklook_next_path: String,
     /// A double click (or Enter) on a picture shows it in DirectLook instead of handing it to the system's photo viewer, so a
     /// folder of pictures can be flipped through with the preview's arrows.
     pub look_pictures_open: bool,
@@ -1958,6 +1968,8 @@ impl Default for Settings {
             git_integration: true,
             show_flatten: false,
             space_quicklook: false,
+            space_quicklook_next: false,
+            quicklook_next_path: String::new(),
             look_pictures_open: false,
             directlook_enabled: true,
             quick_search: true,
@@ -2362,6 +2374,22 @@ impl Settings {
         }
     }
 
+    pub(crate) fn space_previewer(&self) -> SpacePreviewer {
+        // A hand-edited or imported file might enable both. Route both Space and selection changes the same way.
+        if self.space_quicklook_next {
+            SpacePreviewer::QuickLookNext
+        } else if self.space_quicklook {
+            SpacePreviewer::QuickLook
+        } else {
+            SpacePreviewer::DirectLook
+        }
+    }
+
+    pub(crate) fn set_space_previewer(&mut self, previewer: SpacePreviewer) {
+        self.space_quicklook = previewer == SpacePreviewer::QuickLook;
+        self.space_quicklook_next = previewer == SpacePreviewer::QuickLookNext;
+    }
+
     pub fn load() -> Self {
         let mut s = match Self::read_file(true) {
             FileRead::Read(s) => *s,
@@ -2715,6 +2743,9 @@ pub fn update(cx: &mut App, f: impl FnOnce(&mut Settings)) {
     let explorer_theme_before = old.windows_file_explorer_theme;
     cx.update_global::<Settings, _>(|s, _| f(s));
     let s = cx.global::<Settings>().clone();
+    if s.space_quicklook_next != old.space_quicklook_next || s.quicklook_next_path != old.quicklook_next_path {
+        crate::quicklook_next::reset();
+    }
     // (DirectLook reads both from the file: the explorer theme, and background mode for whether it shows its own tray icon)
     let directlook_reload = s.windows_file_explorer_theme != explorer_theme_before || s.run_in_background != old.run_in_background;
     // the dialog DLL reads its per-app list from a file of its own (issue 371)
@@ -2785,6 +2816,30 @@ pub fn update_live(cx: &mut App, f: impl FnOnce(&mut Settings)) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn space_previewers_are_opt_in_and_mutually_exclusive() {
+        use super::SpacePreviewer::*;
+        let mut s: Settings = toml::from_str("").unwrap();
+        assert_eq!(s.space_previewer(), DirectLook);
+        assert!(s.quicklook_next_path.is_empty());
+        s.space_quicklook = true;
+        assert_eq!(s.space_previewer(), QuickLook);
+        s.set_space_previewer(QuickLookNext);
+        assert!(!s.space_quicklook);
+        assert_eq!(s.space_previewer(), QuickLookNext);
+        s.set_space_previewer(QuickLook);
+        assert!(!s.space_quicklook_next);
+        s.set_space_previewer(DirectLook);
+        assert_eq!(s.space_previewer(), DirectLook);
+        let s: Settings = toml::from_str(r#"
+space_quicklook = true
+space_quicklook_next = true
+quicklook_next_path = 'C:\QuickLook Next\App\QuickLook.Next.App.exe'
+"#).unwrap();
+        assert_eq!(s.space_previewer(), QuickLookNext);
+        assert_eq!(s.quicklook_next_path, r"C:\QuickLook Next\App\QuickLook.Next.App.exe");
+    }
+
     /// Issue 1800: an FTP folder pinned to the sidebar came back as `ftp:\...`. The settings file keeps it as it was.
     #[test]
     fn an_ftp_pin_survives_a_save_and_a_load() {
