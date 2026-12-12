@@ -4793,7 +4793,9 @@ fn look(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         }),
     )];
     // QuickLook instead (asked on Discord): shown with DirectLook off too, as that is how it is meant to be used
-    let ql = s.space_quicklook;
+    use crate::settings::SpacePreviewer;
+    let ql = s.space_previewer() == SpacePreviewer::QuickLook;
+    let next = s.space_previewer() == SpacePreviewer::QuickLookNext;
     v.push(card(
         p,
         L::ScanEye,
@@ -4803,7 +4805,29 @@ fn look(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         } else {
             t!("QuickLook kurulu değil: Microsoft Store'dan ya da GitHub'dan (QL-Win/QuickLook) kurulabilir.")
         }),
-        switch("space-ql", p, ql, move |_, cx| settings::update(cx, |s| s.space_quicklook = !ql)),
+        switch("space-ql", p, ql, move |_, cx| settings::update(cx, |s| {
+            s.set_space_previewer(if ql { SpacePreviewer::DirectLook } else { SpacePreviewer::QuickLook });
+        })),
+    ));
+    v.push(card(
+        p,
+        L::ScanEye,
+        t!("Boşluk QuickLook Next'i açsın"),
+        Some(t!("Dosyalar QuickLook Next'e gönderilir ve açık önizleme seçimi izler. QuickLook ile aynı anda kullanılamaz.")),
+        switch("space-ql-next", p, next, move |_, cx| settings::update(cx, |s| {
+            s.set_space_previewer(if next { SpacePreviewer::DirectLook } else { SpacePreviewer::QuickLookNext });
+        })),
+    ));
+    v.push(card(
+        p,
+        L::ScanEye,
+        t!("QuickLook Next programı"),
+        Some(if s.quicklook_next_path.is_empty() {
+            t!("Taşınabilir sürümün App klasöründeki QuickLook.Next.App.exe dosyasını seçin.")
+        } else {
+            &s.quicklook_next_path
+        }),
+        button("ql-next-browse", p, t!("Gözat"), |window, cx| pick_into(window, cx, t!("QuickLook Next programı"), PickTarget::QuickLookNext)),
     ));
     if !enabled {
         return v;
@@ -5828,6 +5852,7 @@ enum PickTarget {
     Terminal,
     TextEditor,
     Git,
+    QuickLookNext,
 }
 
 /// Runs a Windows file dialog on the shell thread and applies the result.
@@ -5850,6 +5875,7 @@ fn pick_into(_window: &mut Window, cx: &mut App, title: &str, target: PickTarget
         PickTarget::Terminal => 4,
         PickTarget::TextEditor => 5,
         PickTarget::Git => 6,
+        PickTarget::QuickLookNext => 7,
     };
     rf_win::sta::run(move |owner| {
         use rf_win::dialogs::{Pick, pick};
@@ -5859,6 +5885,7 @@ fn pick_into(_window: &mut Window, cx: &mut App, title: &str, target: PickTarget
         let r = match kind {
             0 => pick(owner, &title, Pick::File { filters: &f(&images) }),
             1 | 4 | 5 | 6 => pick(owner, &title, Pick::File { filters: &f(&exe) }),
+            7 => pick(owner, &title, Pick::File { filters: &[("QuickLook.Next.App.exe", "QuickLook.Next.App.exe")] }),
             2 => pick(owner, &title, Pick::Save { filters: &f(&toml), default_name: "rustyfiles-ayarlar.toml" }),
             _ => pick(owner, &title, Pick::File { filters: &f(&toml) }),
         };
@@ -5874,6 +5901,15 @@ fn pick_into(_window: &mut Window, cx: &mut App, title: &str, target: PickTarget
                 s.terminal_profile.clear();
             }),
             5 => settings::update(cx, |s| s.text_editor_path = path.display().to_string()),
+            7 => {
+                if rf_win::quicklook_next::valid_executable(&path) {
+                    settings::update(cx, |s| s.quicklook_next_path = path.display().to_string());
+                } else if let Some(window) = cx.active_window() {
+                    let _ = window.update(cx, |_, window, cx| {
+                        crate::prompt::notice(t!("QuickLook Next programı"), t!("Taşınabilir sürümün App klasöründeki QuickLook.Next.App.exe dosyasını seçin.").into(), window, cx);
+                    });
+                }
+            }
             6 => {
                 let program = path.display().to_string();
                 rf_win::git_program::forget(&program);
@@ -5948,6 +5984,7 @@ fn pick_into(_window: &mut Window, cx: &mut App, title: &str, target: PickTarget
 fn program_key_name(key: &str) -> &'static str {
     match key {
         "git_path" => t!("Git programı"),
+        "quicklook_next_path" => t!("QuickLook Next programı"),
         "ide_path" => t!("Kod düzenleyici"),
         "terminal_path" => t!("Terminal"),
         "text_editor_path" => t!("Metin düzenleyici"),

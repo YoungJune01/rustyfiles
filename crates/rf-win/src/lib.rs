@@ -124,6 +124,7 @@ pub mod scrollbars;
 pub mod sendto;
 pub mod startup;
 pub mod single_instance;
+pub mod quicklook_next;
 pub mod snip;
 // the text in a picture, read by Windows' own OCR engine (the snip's Copy text)
 pub mod ocr;
