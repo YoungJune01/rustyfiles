@@ -47,6 +47,8 @@ pub const PRIVATE_KEYS: &[&str] = &[
     "saved_sessions",
     "dialog_folders",
     "dock_weather_city",
+    // Start shortcut paths and the apps installed on this machine are not portable settings.
+    "start_library",
     // (a calendar feed's address often carries the account's private token: it must not travel in a file meant to be shared)
     "dock_calendar_url",
     "ferry_name",
@@ -58,6 +60,9 @@ pub const PRIVATE_KEYS: &[&str] = &[
     "recent_removed",
     "window",
 ];
+
+// Old preview keys are aliases, not settings fields to copy back on import.
+const PRIVATE_START_PREVIEW_KEYS: &[&str] = &["dock_start_library", "dock_start_app_folders"];
 
 /// The keys of [`PROGRAM_KEYS`] whose value in `imported` is another than in `current` (missing counts as empty).
 pub fn changed_programs(imported: &toml::Table, current: &toml::Table) -> Vec<&'static str> {
@@ -99,7 +104,7 @@ fn map_strings(v: &mut toml::Value, f: &dyn Fn(&str) -> String) {
 /// The text of an exported settings file: the settings with the profile's paths made portable, and the Open / Save dialog choice.
 pub fn export_text(settings: &toml::Table, dialogs_on: bool, profile: &str) -> Result<String, toml::ser::Error> {
     let mut t = settings.clone();
-    for k in PRIVATE_KEYS {
+    for k in PRIVATE_KEYS.iter().chain(PRIVATE_START_PREVIEW_KEYS) {
         t.remove(*k);
     }
     let mut v = toml::Value::Table(t);
@@ -114,7 +119,7 @@ pub fn export_text(settings: &toml::Table, dialogs_on: bool, profile: &str) -> R
 pub fn import_text(text: &str, profile: &str) -> Result<(String, Option<bool>), String> {
     let mut t: toml::Table = toml::from_str(text).map_err(|e| e.to_string())?;
     let dialogs = t.remove(DIALOGS_KEY).and_then(|v| v.as_bool());
-    for k in PRIVATE_KEYS {
+    for k in PRIVATE_KEYS.iter().chain(PRIVATE_START_PREVIEW_KEYS) {
         t.remove(*k);
     }
     let mut v = toml::Value::Table(t);
@@ -166,6 +171,7 @@ pub fn apply_import(text: String, dialogs: Option<bool>, take_programs: bool, cx
                 s.search_history = old.search_history.clone();
                 s.dialog_folders = old.dialog_folders.clone();
                 s.dock_weather_city = old.dock_weather_city.clone();
+                s.start_library = old.start_library.clone();
                 s.dock_calendar_url = old.dock_calendar_url.clone();
                 s.ferry_name = old.ferry_name.clone();
                 s.ferry_inbox = old.ferry_inbox.clone();
@@ -202,6 +208,14 @@ s.recent_hidden = old.recent_hidden.clone();
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn start_layout_is_not_shared_between_machines() {
+        let local: toml::Table = toml::from_str("[start_library]\nshortcuts = ['secret-path.exe']\n").unwrap();
+        assert!(!export_text(&local, false, "").unwrap().contains("secret-path"));
+        let (imported, _) = import_text("[start_library]\ninitialized = true\n[dock_start_library]\ninitialized = true\n[dock_start_app_folders]\napp = 'Tools'\n", "").unwrap();
+        assert!(toml::from_str::<toml::Table>(&imported).unwrap().is_empty());
+    }
 
     #[test]
     fn programs_are_found_and_private_things_neither_leave_nor_arrive() {

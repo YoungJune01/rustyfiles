@@ -64,7 +64,7 @@ const KEEP_PRIVATE: &[&str] = &[
     "dialog_folders", "dialog_last_folders", "dock_weather_city", "ferry_inbox", "ferry_name", 
     "picker_preview_open", "picker_search_everywhere", "picker_size", "props_size", 
     "recent_cleared_ms", "saved_sessions", "search_history", "session_active", "session_panes", 
-    "session_tab_marks", "session_tabs", "sidebar_folded", "window", "window_display", 
+    "session_tab_marks", "session_tabs", "sidebar_folded", "start_library", "window", "window_display",
 ];
 
 /// Fields that belong to no page: only the reset-all puts them back (the legacy switches are migrated on load, so the file
@@ -248,7 +248,7 @@ const FIELD_NAMES: &[&str] = &[
     "dock_search_hypersearch", "dock_tray_compact", "dock_tray_two_rows", "dock_scroll_volume", "dock_scroll_volume_overall", 
     "dock_magnify", "dock_hover_previews", "dock_preview_middle_close", "dock_app_menu", 
     "dock_gap_menu", "dock_edge_gap", "dock_thin_when_maximized", "dock_compact_when_thin", "dock_window_title_size", "dock_pins_main_only", 
-    "dock_start_recommended", "dock_power_skip_confirmation", "dock_start_grow", "dock_start_size", "dock_size", "dock_all_monitors", "shell_clip_panel", 
+    "dock_start_recommended", "start_library", "dock_power_skip_confirmation", "dock_start_grow", "dock_start_size", "dock_size", "dock_all_monitors", "shell_clip_panel",
     "dock_apps_where", "shell_desktop_cover", "shell_win_key", "shell_own_switcher", 
     "shell_tray_host", "shell_hide_taskbar", "shell_taskbar_fully_hidden", "dock_minimize_flight", 
     "snip_autosave", "dock_one_switch", "parts_unnamed_in_old_file", "desktop_icon_this_pc", 
@@ -375,6 +375,7 @@ mod tests {
         s.search_history = vec!["secret".into()];
         s.session_tabs = vec!["C:\\".into()];
         s.dock_weather_city = "Erzincan".into();
+        s.start_library.move_to("test-app", Some("Tools"));
         reset_all_fields(&mut s);
         assert!(s.delete_to_bin);
         assert_eq!(s.language, crate::i18n::Lang::En);
@@ -386,6 +387,7 @@ mod tests {
         assert_eq!(s.search_history, vec![String::from("secret")], "the history stayed");
         assert_eq!(s.session_tabs, vec![String::from("C:\\")], "the saved tabs stayed (issue 2143)");
         assert_eq!(s.dock_weather_city, "Erzincan");
+        assert_eq!(s.start_library.folder_of("test-app"), Some("Tools"));
         let table = toml::Table::try_from(&s).unwrap();
         assert_eq!(table.get("delete_to_bin"), Some(&toml::Value::Boolean(true)), "a reset field goes back to its default in the file");
     }

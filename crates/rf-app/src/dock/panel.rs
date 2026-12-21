@@ -381,6 +381,10 @@ pub fn view(cx: &App) -> Option<Entity<StartView>> {
     panel(cx).and_then(|p| p.start.clone())
 }
 
+pub(super) fn start_hwnd(cx: &App) -> Option<isize> {
+    panel(cx)?.slot(PanelId::START).map(|slot| slot.hwnd).filter(|&hwnd| hwnd != 0)
+}
+
 /// The left island's view on the active monitor (the growth tells it to draw again when it starts and ends).
 pub fn left_view(cx: &App) -> Option<Entity<LeftIsland>> {
     host::left_island_on(host::active(cx), cx).or_else(|| panel(cx).and_then(|p| p.left.clone()))
@@ -929,7 +933,8 @@ fn watch_once(serial: u64, cx: &mut App) -> bool {
     let Some(p) = cx.try_global::<PanelHost>() else { return false };
     let Some(open) = p.open.filter(|_| p.serial == serial) else { return false };
     let Some(slot) = p.slot(open) else { return false };
-    if crate::snip::active(cx) {
+    // The Start shortcut picker owns the foreground until it returns; it is modal to this panel, not an outside click.
+    if crate::snip::active(cx) || (open == PanelId::START && p.start.as_ref().is_some_and(|view| view.read(cx).picking_start_shortcut)) {
         cx.global_mut::<PanelHost>().mouse_was_down = geo::any_button_down();
         return true;
     }

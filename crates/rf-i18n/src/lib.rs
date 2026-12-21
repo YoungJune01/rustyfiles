@@ -22,6 +22,8 @@ include!(concat!(env!("OUT_DIR"), "/locales.rs"));
 #[path = "../../rf-app/src/i18n_en.rs"]
 pub mod i18n_en;
 
+mod start_zh;
+
 /// The language setting. `Other(i)` is `LOCALES[i]`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Lang {
@@ -340,13 +342,16 @@ fn inflate(packed: &[u8]) -> String {
 fn table(i: u16) -> Option<&'static HashMap<u32, &'static str>> {
     let cell = TABLES.get(i as usize)?;
     Some(cell.get_or_init(|| {
-        let raw: HashMap<String, String> = serde_json::from_str(&inflate(LOCALES[i as usize].1)).unwrap_or_else(|e| {
-            log::warn!("i18n: {} unreadable: {e}", LOCALES[i as usize].0);
+        let (code, packed) = LOCALES[i as usize];
+        let raw: HashMap<String, String> = serde_json::from_str(&inflate(packed)).unwrap_or_else(|e| {
+            log::warn!("i18n: {code} unreadable: {e}");
             HashMap::new()
         });
-        raw.into_iter()
+        let mut texts = raw.into_iter()
             .filter_map(|(k, v)| Some((u32::from_str_radix(&k, 16).ok()?, &*Box::leak(v.into_boxed_str()))))
-            .collect()
+            .collect();
+        start_zh::fill_gaps(code, &mut texts);
+        texts
     }))
 }
 

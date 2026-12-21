@@ -21,6 +21,8 @@ use crate::dock::cc_model::Words;
 
 /// The account picture's size on the screen.
 const AVATAR: f32 = 28.0;
+const LIST_INSET: f32 = 10.0;
+const LIST_ICON: f32 = 24.0;
 
 /// A recommended entry as the panel draws it: what it opens and its second line, worked out when the reading came.
 #[derive(Clone)]
@@ -79,8 +81,15 @@ fn read_recs() -> Vec<(Pick, String)> {
         .collect()
 }
 
-fn heading(text: &'static str, color: Hsla) -> Div {
+fn heading(text: impl Into<SharedString>, color: Hsla) -> Div {
+    let text: SharedString = text.into();
     div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).text_color(color).child(text)
+}
+
+fn list_folder_picture(expanded: bool, pal: Palette) -> Div {
+    div().size(px(LIST_ICON)).flex_shrink_0().flex().items_center().justify_center()
+        .rounded(theme::RADIUS_SM).bg(pal.field_fill().hsla())
+        .child(Icon::new(if expanded { L::FolderOpen } else { L::Folder }).size(px(15.)).text_color(pal.text_secondary().hsla()))
 }
 
 impl StartView {
@@ -442,15 +451,16 @@ impl StartView {
     }
 
     fn apps_section(&self, pal: Palette, theme: ThemePalette, overview: bool, after_pins: bool, cx: &mut Context<Self>) -> impl IntoElement {
-        let n = self.rows.len();
+        let n = self.current_list().rows.len();
         let list = uniform_list(
             "start-all-apps",
             n,
             cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
                 let pal = super::super::panel::palette(cx);
                 let theme = theme_of(pal);
-                let (hover, sel_fill) = (pal.hover_fill().hsla(), theme.selection);
-                let wanted: Vec<(usize, Row)> = range.filter_map(|r| this.rows.get(r).cloned().map(|row| (r, row))).collect();
+                let (hover, pressed, sel_fill) = (pal.hover_fill().hsla(), pal.pressed_fill().hsla(), theme.selection);
+                let secondary = pal.text_secondary().hsla();
+                let wanted: Vec<(usize, Row)> = range.filter_map(|r| this.current_list().rows.get(r).cloned().map(|row| (r, row))).collect();
                 wanted
                     .into_iter()
                     .map(|(r, row)| match row {
@@ -459,41 +469,83 @@ impl StartView {
                             .h(px(ROW_H))
                             .flex()
                             .items_center()
-                            .px(px(10.))
+                            .px(px(LIST_INSET))
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(pal.text_secondary().hsla())
+                            .text_color(secondary)
                             .child(h)
-                            .when(overview, |d| d.rounded(px(6.))
-                                .hover(move |s| s.bg(hover)).cursor_pointer()
-                                .on_click(cx.listener(|this, _, window, cx| this.open_alphabet(window, cx))))
+                            .rounded(theme::RADIUS_SM)
+                            .hover(move |s| s.bg(hover)).cursor_pointer()
+                            .on_click(cx.listener(|this, _, window, cx| this.open_alphabet(window, cx)))
                             .into_any_element(),
                         Row::App(ai) => {
-                            let Some(app) = this.apps.get(ai).cloned() else { return div().h(px(ROW_H)).into_any_element() };
+                            if let Some(&startlist::Item::Folder(i)) = this.current_list().items.get(ai) {
+                                let selected = this.cursor == Some(Cursor::App(ai));
+                                let name = this.catalog.folders[i].name.clone();
+                                let expanded = this.expanded_groups.contains(&name);
+                                return h_flex()
+                                    .id(("start-list-folder", i))
+                                    .relative()
+                                    .h(px(ROW_H)).px(px(LIST_INSET)).gap_3().items_center().rounded(theme::RADIUS).cursor_pointer()
+                                    .when(selected, |d| d.bg(sel_fill).child(theme::selection_pill(&theme)))
+                                    .when(!selected && expanded, |d| d.bg(hover))
+                                    .when(!selected, |d| d.hover(move |s| s.bg(if expanded { pressed } else { hover })))
+                                    .active(move |s| s.bg(pressed))
+                                    .child(list_folder_picture(expanded, pal))
+                                    .child(div().flex_1().min_w_0().truncate().text_sm().font_weight(FontWeight::MEDIUM).child(name))
+                                    .child(Icon::new(if expanded { L::ChevronDown } else { L::ChevronRight })
+                                        .size(px(12.)).text_color(secondary))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if this.click_allowed() {
+                                            this.toggle_list_folder(i, cx);
+                                        }
+                                    }))
+                                    .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &MouseDownEvent, _, cx| this.open_list_group_menu(i, ev.position, cx)))
+                                    .into_any_element();
+                            }
+                            let Some(app) = this.list_app(ai).cloned() else { return div().h(px(ROW_H)).into_any_element() };
                             let selected = this.cursor == Some(Cursor::App(ai));
-                            let icon = this.app_picture(&app, 24.0, pal, cx);
+                            let icon = this.app_picture(&app, LIST_ICON, pal, cx);
                             let (a1, a2, a3) = (app.clone(), app.clone(), app.clone());
+                            let hidden = this.show_hidden_apps;
+                            let items = &this.current_list().items;
+                            let nested = matches!(items.get(ai), Some(startlist::Item::ChildApp(_)));
+                            let last_child = !matches!(items.get(ai + 1), Some(startlist::Item::ChildApp(_)));
+                            let custom = startlist::shortcut_path(&app.id).is_some();
                             h_flex()
                                 .id(("start-app", r))
                                 .relative()
                                 .h(px(ROW_H))
-                                .px(px(10.))
+                                .px(px(LIST_INSET))
+                                .when(nested, |d| d.pl(px(LIST_INSET + LIST_ICON)))
                                 .gap_3()
                                 .items_center()
-                                .rounded(px(8.))
+                                .rounded(theme::RADIUS)
                                 .cursor_pointer()
                                 .when(selected, |d| d.bg(sel_fill).child(theme::selection_pill(&theme)))
                                 .when(!selected, |d| d.hover(move |s| s.bg(hover)))
+                                // Follow the folder icon's centre so the inset reads as a group, even when its header has scrolled away.
+                                .when(nested, |d| {
+                                    let x = px(LIST_INSET + LIST_ICON / 2.);
+                                    let line = pal.separator().hsla();
+                                    d.child(div().absolute().left(x).top_0().w(px(1.)).h(px(if last_child { ROW_H / 2. } else { ROW_H })).bg(line))
+                                        .child(div().absolute().left(x).top(px(ROW_H / 2.)).w(px(6.)).h(px(1.)).bg(line))
+                                })
                                 .child(icon)
                                 .child(div().flex_1().min_w_0().truncate().text_sm().child(app.name.clone()))
+                                .when(hidden, |d| d.child(div().text_sm().text_color(secondary).child(t!("Geri yükle"))))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if this.click_allowed() {
-                                        this.launch_app(a1.clone(), cx)
+                                        if hidden {
+                                            this.change_library(cx, |library| library.restore(&a1.id));
+                                        } else {
+                                            this.launch_app(a1.clone(), cx);
+                                        }
                                     }
                                 }))
-                                // a press that moves picks the app up (to the dock, or out of the panel as a shortcut)
-                                .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &MouseDownEvent, _, cx| this.drag_press(drag::Picked::Listed { app: a3.clone() }, ev.position, None, cx)))
-                                .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &MouseDownEvent, _, cx| this.open_menu(a2.clone(), ev.position, cx)))
+                                // A file added only to this Start needs no AppsFolder drag; it can be opened in its own folder.
+                                .when(!hidden && !custom, |d| d.on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &MouseDownEvent, _, cx| this.drag_press(drag::Picked::Listed { app: a3.clone() }, ev.position, None, cx))))
+                                .when(!hidden, |d| d.on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &MouseDownEvent, _, cx| this.open_list_menu(a2.clone(), ev.position, cx))))
                                 .into_any_element()
                         }
                     })
@@ -504,29 +556,75 @@ impl StartView {
         .flex_1()
         .min_h_0();
 
-        let button = if overview {
+        let button = if self.show_hidden_apps {
+            self.page_button("start-hidden-back", t!("Geri"), true, pal, theme, cx, |this, window, cx| this.show_hidden(false, window, cx))
+        } else if overview {
             self.page_button("start-index", "A–Z", false, pal, theme, cx, |this, window, cx| this.open_alphabet(window, cx))
         } else {
             self.page_button("start-back", t!("Geri"), true, pal, theme, cx, |this, window, cx| this.set_page(Page::Home, window, cx))
         };
+        let title = if self.show_hidden_apps { t!("Gizli uygulamalar") } else { t!("Tüm uygulamalar") };
+        let (hover, pressed, secondary) = (pal.hover_fill().hsla(), pal.pressed_fill().hsla(), pal.text_secondary().hsla());
+        let tool = |id, icon, text| h_flex().id(id).h(px(28.)).px(px(8.)).gap(px(4.)).items_center()
+            .rounded(theme::RADIUS_SM).cursor_pointer().hover(move |s| s.bg(hover)).active(move |s| s.bg(pressed))
+            .child(Icon::new(icon).size(px(12.)).text_color(secondary)).child(div().text_size(px(12.)).child(text));
+        let tools = h_flex().items_center().gap(px(4.)).flex_shrink_0()
+            .when(!self.show_hidden_apps, |d| d
+                .child(tool("start-add-shortcut", L::Plus, t!("Ekle")).on_click(cx.listener(|this, _, _, cx| this.add_start_shortcut(None, cx))))
+                .child(tool("start-show-hidden", L::EyeOff, t!("Gizli")).on_click(cx.listener(|this, _, window, cx| this.show_hidden(true, window, cx))))
+                .child(div().w(px(1.)).h(px(14.)).bg(pal.separator().hsla())))
+            .child(button);
         v_flex()
             .w_full()
             .flex_1()
             .min_h_0()
             .when(after_pins, |d| d.mt(px(page::SECTION_GAP)))
-            .child(h_flex().h(px(page::HEAD_H)).flex_shrink_0().items_center().justify_between().child(heading(t!("Tüm uygulamalar"), pal.text().hsla())).child(button))
+            .child(h_flex().h(px(page::HEAD_H)).flex_shrink_0().items_center().justify_between().child(div().min_w_0().truncate().child(heading(title, pal.text().hsla()))).child(tools))
+            .when(self.apps_ready && !self.show_hidden_apps && !cx.global::<crate::settings::Settings>().start_library.initialized, |d| {
+                d.child(h_flex().flex_shrink_0().child(if self.importing_groups {
+                    div().px(px(8.)).h(px(28.)).flex().items_center().text_size(px(12.)).text_color(secondary)
+                        .child(t!("Windows Başlat klasörleri içe aktarılıyor…")).into_any_element()
+                } else {
+                    tool("start-import-groups", L::FolderDown, t!("Windows Başlat klasörlerini içe aktar"))
+                        .on_click(cx.listener(|this, _, _, cx| this.import_windows_groups(cx))).into_any_element()
+                }))
+            })
             .child(div().h(px(8.)).flex_shrink_0())
             .child(v_flex().relative().flex_1().min_h_0()
                 .child(list)
+                .when(self.show_hidden_apps && n == 0, |d| d.child(div().absolute().top(px(8.)).left(px(10.)).text_sm().text_color(pal.text_secondary().hsla()).child(t!("Gizli uygulama yok."))))
                 .when(cx.global::<crate::settings::Settings>().show_scrollbar, |d| {
                     d.child(Scrollbar::list("start-apps-scrollbar", &self.list_scroll, crate::folder_view::scrollbar_mode()))
                 }))
             .child(div().h(px(12.)).flex_shrink_0())
     }
 
+    pub(super) fn render_list_folder_edit(&self, pal: Palette, theme: ThemePalette, cx: &mut Context<Self>) -> AnyElement {
+        let Some(edit) = &self.list_folder_edit else { return div().into_any_element() };
+        let input = edit.input.clone();
+        let (hover, pressed, text) = (pal.hover_fill().hsla(), pal.pressed_fill().hsla(), pal.text().hsla());
+        let button = |id, label| h_flex().id(id).h(px(32.)).px(px(12.)).items_center().rounded(theme::RADIUS_SM)
+            .text_sm().cursor_pointer().active(move |s| s.bg(pressed)).child(label);
+        let renaming = matches!(&edit.kind, ListEditKind::RenameGroup(_));
+        let form = v_flex()
+            .gap_3().w_full().max_w(px(400.))
+            .child(h_flex().h(px(page::HEAD_H)).items_center().gap_2().child(list_folder_picture(false, pal))
+                .child(heading(if renaming { t!("Başlat grubunu yeniden adlandır") } else { t!("Klasöre taşı…") }, text)))
+            .when(!renaming, |d| d.child(div().text_sm().text_color(pal.text_secondary().hsla())
+                .child(t!("Yeni bir klasör adı veya mevcut bir klasörün adını yazın."))))
+            .child(div().px(px(8.)).rounded(theme::RADIUS).bg(pal.field_fill().hsla()).border_1().border_color(pal.separator().hsla())
+                .child(crate::text_menu::input(&input).appearance(false)))
+            .child(h_flex().gap_2().justify_end()
+                .child(button("list-folder-cancel", t!("İptal")).hover(move |s| s.bg(hover))
+                    .on_click(cx.listener(|this, _, window, cx| this.close_list_folder_edit(window, cx))))
+                .child(button("list-folder-save", t!("Uygula")).bg(theme.selection).hover(move |s| s.bg(pressed))
+                    .on_click(cx.listener(|this, _, window, cx| this.commit_list_folder(window, cx)))));
+        div().flex().w_full().justify_center().px(px(PAD)).child(form).into_any_element()
+    }
+
     pub(super) fn render_alphabet(&self, pal: Palette, theme: ThemePalette, cx: &mut Context<Self>) -> AnyElement {
         let (hover, text, secondary) = (pal.hover_fill().hsla(), pal.text().hsla(), pal.text_secondary().hsla());
-        let cells = startlist::jump_index(&self.rows, self.turkish);
+        let cells = startlist::jump_index(&self.current_list().rows, self.turkish);
         let mut grid = v_flex().items_center().w_full().py(px(16.));
         for (line, items) in cells.chunks(INDEX_COLS).enumerate() {
             let mut row = h_flex().w(px(44. * INDEX_COLS as f32)).flex_shrink_0();

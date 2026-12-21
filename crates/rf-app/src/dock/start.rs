@@ -28,6 +28,7 @@
 //! Menus (right click on an app, the power button) are drawn inside this window: a separate menu window would take the activation and
 //! the panel would close under it.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -88,6 +89,17 @@ enum How {
     ShowInFolder,
 }
 
+enum ListEditKind {
+    MoveApp(String),
+    RenameGroup(String),
+}
+
+struct ListFolderEdit {
+    kind: ListEditKind,
+    input: Entity<InputState>,
+    _sub: Subscription,
+}
+
 /// The menu of an app (right click).
 struct AppMenu {
     app: AppEntry,
@@ -101,9 +113,24 @@ struct AppMenu {
     pinned_dock: bool,
     /// The menu of an app in the open folder (it can be taken out of it).
     in_folder: bool,
+    listed: bool,
+    in_list_folder: bool,
 }
 
-/// The rows of the app menu, top to bottom.
+struct ListGroupMenu {
+    folder: usize,
+    at: Point<Pixels>,
+}
+
+#[derive(Clone, Copy)]
+enum ItemMenuAction {
+    App(AppMenuItem),
+    ToggleGroup,
+    RenameGroup,
+    AddGroupShortcut,
+}
+
+type ItemMenuRow = (ItemMenuAction, L, &'static str);
 /// Whether a click or Enter does anything: the panel is shown, it is not on its way out (a choice was made: a double click or a held
 /// Enter must not choose twice) and no menu was dismissed a moment ago (the second click of a double click on a menu item must not
 /// fall through to what lies under the place the menu was).
@@ -127,6 +154,10 @@ enum AppMenuItem {
     Location,
     /// Out of the folder it is in (issue 88).
     OutOfFolder,
+    MoveToListFolder,
+    OutOfListFolder,
+    HideListApp,
+    RemoveListShortcut,
     /// A shortcut on the user's desktop, for a packaged app too (it has no file of its own to drag: Claude, reported on Discord on
     /// 2026-12-13).
     DesktopShortcut,
@@ -148,18 +179,33 @@ fn free_link_path(dir: &std::path::Path, name: &str) -> PathBuf {
 
 impl AppMenu {
     fn items(&self) -> Vec<AppMenuItem> {
-        let mut v = vec![AppMenuItem::Pin];
-        if self.pinned_dock || self.can_pin_dock {
-            v.push(AppMenuItem::PinDock);
+        let custom = startlist::shortcut_path(&self.app.id).is_some();
+        let mut v = Vec::new();
+        if !custom {
+            v.push(AppMenuItem::Pin);
+            if self.pinned_dock || self.can_pin_dock {
+                v.push(AppMenuItem::PinDock);
+            }
         }
         if self.in_folder {
             v.push(AppMenuItem::OutOfFolder);
         }
-        v.push(AppMenuItem::Admin);
+        if self.listed {
+            v.push(AppMenuItem::MoveToListFolder);
+            if self.in_list_folder {
+                v.push(AppMenuItem::OutOfListFolder);
+            }
+            v.push(if custom { AppMenuItem::RemoveListShortcut } else { AppMenuItem::HideListApp });
+        }
+        if !custom {
+            v.push(AppMenuItem::Admin);
+        }
         if self.location.is_some() {
             v.push(AppMenuItem::Location);
         }
-        v.push(AppMenuItem::DesktopShortcut);
+        if !custom {
+            v.push(AppMenuItem::DesktopShortcut);
+        }
         v
     }
 }
@@ -188,7 +234,14 @@ pub struct StartView {
 
     // the data
     apps: Arc<Vec<AppEntry>>,
-    rows: Vec<Row>,
+    catalog: startlist::Catalog,
+    library: startlist::Library,
+    show_hidden_apps: bool,
+    importing_groups: bool,
+    pub(super) picking_start_shortcut: bool,
+    expanded_groups: HashSet<String>,
+    expanded_list: Option<startlist::List>,
+    list_folder_edit: Option<ListFolderEdit>,
     /// The list `apps` was made from (a newer list from the shell is sorted again).
     source: Option<Arc<Vec<AppEntry>>>,
     apps_ready: bool,
@@ -245,6 +298,7 @@ pub struct StartView {
     results_scroll: ScrollHandle,
     reveal_results: bool,
     app_menu: Option<AppMenu>,
+    list_group_menu: Option<ListGroupMenu>,
     /// The row of the app menu the keyboard is on.
     app_hi: usize,
     power: PowerMenu,
@@ -453,7 +507,14 @@ impl StartView {
             notice: None,
             quiet_until: Instant::now(),
             apps: Arc::new(Vec::new()),
-            rows: Vec::new(),
+            catalog: Default::default(),
+            library: Default::default(),
+            show_hidden_apps: false,
+            importing_groups: false,
+            picking_start_shortcut: false,
+            expanded_groups: HashSet::new(),
+            expanded_list: None,
+            list_folder_edit: None,
             source: None,
             apps_ready: false,
             apps_failed: false,
@@ -491,6 +552,7 @@ impl StartView {
             results_scroll: ScrollHandle::new(),
             reveal_results: false,
             app_menu: None,
+            list_group_menu: None,
             app_hi: 0,
             power: PowerMenu::Closed,
             power_hi: 0,
@@ -556,7 +618,7 @@ impl StartView {
         self.closing = false;
         self.notice = None;
         self.anim = Some((Instant::now(), true));
-        self.app_menu = None;
+        self.close_item_menu();
         self.power = PowerMenu::Closed;
         self.power_since = None;
         self.confirm_yes = false;
@@ -565,6 +627,10 @@ impl StartView {
         self.page = Page::Home;
         self.overview = cx.global::<Settings>().dock_start_app_overview;
         self.dims = dims(cx);
+        self.expanded_groups.clear();
+        self.expanded_list = None;
+        self.show_hidden_apps = false;
+        self.list_folder_edit = None;
         self.alphabet = None;
         self.spot = None;
         self.cursor = None;
@@ -621,7 +687,7 @@ impl StartView {
     /// opens when the panel is on the screen (`on_shown`), because opening starts from a clean state.
     pub fn show_power_menu(&mut self, cx: &mut Context<Self>) {
         if self.open() && self.shown {
-            self.app_menu = None;
+            self.close_item_menu();
             self.power_hi = 0;
             self.set_power(PowerMenu::Open, cx);
         } else {
@@ -669,8 +735,9 @@ impl StartView {
         self._grace = None;
         self.pending = None;
         self.files_req = 0;
-        self.app_menu = None;
+        self.close_item_menu();
         self.folder = None;
+        self.list_folder_edit = None;
         self.power = PowerMenu::Closed;
         self.power_on_shown = false;
         cx.notify();
@@ -730,7 +797,7 @@ impl StartView {
     // ------------------------------------------------------------------ the data
 
     /// Reads the app list (cached by the quick search after the first time) and the pins in the background; sorts again only when the
-    /// list is a new one.
+    /// list or the folder assignments changed.
     fn load_data(&mut self, cx: &mut Context<Self>) {
         // (Windows' settings catalogue too, so that the first search has its rows)
         crate::settings_rows::warm();
@@ -742,15 +809,18 @@ impl StartView {
         let turkish = self.turkish;
         let have_pins = self.pins_loaded;
         let last = self.source.clone();
+        let library = cx.global::<Settings>().start_library.clone();
+        let layout_changed = self.library != library;
         cx.spawn(async move |this, cx| {
             let work = cx.background_executor().spawn(async move {
                 let list = quick_search::apps();
                 let fresh = last.as_ref().is_none_or(|l| !Arc::ptr_eq(l, &list));
-                let sorted = fresh.then(|| {
+                let sorted = (fresh || layout_changed).then(|| {
                     let mut v: Vec<AppEntry> = (*list).clone();
+                    v.extend(startlist::shortcuts(&library));
                     startlist::sort_apps(&mut v, turkish);
-                    let rows = startlist::rows(&v, turkish);
-                    (v, rows)
+                    let catalog = startlist::Catalog::build(&v, &library, turkish);
+                    (v, catalog, library)
                 });
                 let pins = if have_pins { None } else { load_or_seed_pins(&list) };
                 (list, sorted, pins)
@@ -761,17 +831,27 @@ impl StartView {
                 // (the list of the last run was shown, and the shell's own came while this one was being sorted)
                 let newer = quick_search::apps_if_read().is_some_and(|l| !Arc::ptr_eq(&l, &list));
                 me.source = Some(list);
-                if let Some((v, rows)) = sorted {
+                if let Some((v, catalog, library)) = sorted {
+                    me.library = library;
                     me.apps_ready = !v.is_empty();
                     me.apps_failed = v.is_empty();
                     me.apps = Arc::new(v);
-                    me.rows = rows;
+                    me.catalog = catalog;
+                    me.rebuild_expanded_list();
+                    // A folder's index can change when the catalog is rebuilt.
+                    me.list_group_menu = None;
+                    me.alphabet = None;
+                    me.cursor = None;
                 }
                 if let Some(p) = pins {
                     me.pins = p;
                     me.pins_loaded = true;
                 }
                 me.rebuild_pin_cells();
+                // A folder can be edited while the installed app list is being refreshed.
+                if me.library != cx.global::<Settings>().start_library {
+                    me.load_data(cx);
+                }
                 cx.notify();
                 if newer && me.open() {
                     me.load_data(cx);
@@ -849,6 +929,7 @@ impl StartView {
             return;
         }
         self.query = q.clone();
+        self.list_folder_edit = None;
         self.alphabet = None;
         self.best_is_file = quick_search::best_is_a_file(&q);
         super::panel::set_typed(&q, cx);
@@ -858,7 +939,7 @@ impl StartView {
         self.selection = Selection::First;
         self.sel_ix = 0;
         self.pending = None;
-        self.app_menu = None;
+        self.close_item_menu();
         if !search::wants_files(&q) {
             self._search = None;
             self._files = None;
@@ -1061,6 +1142,16 @@ impl StartView {
         if !self.live() {
             return;
         }
+        if let Some(path) = startlist::shortcut_path(&app.id) {
+            let path = path.to_path_buf();
+            let launch = if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("lnk")) {
+                rf_win::dock::model::Launch::Link(path)
+            } else {
+                rf_win::dock::model::Launch::Exe { path, args: String::new() }
+            };
+            self.run_then_close(crate::shellless::start_failure_text, move || rf_win::dock::launch::start(&launch), cx);
+            return;
+        }
         quick_search::remember(&Item { target: Target::App { id: app.id.clone(), name: app.name.clone() }, title: app.name.clone(), detail: String::new(), section: Section::Apps, score: 0 });
         self.run_then_close(crate::shellless::start_failure_text, move || startapps::launch(&app), cx);
     }
@@ -1122,22 +1213,49 @@ impl StartView {
         cx.notify();
     }
 
+    fn close_item_menu(&mut self) {
+        self.app_menu = None;
+        self.list_group_menu = None;
+    }
+
+    fn open_list_group_menu(&mut self, folder: usize, at: Point<Pixels>, cx: &mut Context<Self>) {
+        if !self.live() || self.catalog.folders.get(folder).is_none() {
+            return;
+        }
+        self.app_menu = None;
+        self.power = PowerMenu::Closed;
+        self.app_hi = 0;
+        self.list_group_menu = Some(ListGroupMenu { folder, at });
+        cx.notify();
+    }
+
     fn open_menu(&mut self, app: AppEntry, at: Point<Pixels>, cx: &mut Context<Self>) {
-        self.open_menu_with(app, at, false, cx);
+        self.open_menu_with(app, at, false, false, cx);
     }
 
     /// The menu of an app in the open folder: it has "Klasörden çıkar".
     fn open_menu_in_folder(&mut self, app: AppEntry, at: Point<Pixels>, cx: &mut Context<Self>) {
-        self.open_menu_with(app, at, true, cx);
+        self.open_menu_with(app, at, true, false, cx);
     }
 
-    fn open_menu_with(&mut self, app: AppEntry, at: Point<Pixels>, in_folder: bool, cx: &mut Context<Self>) {
+    fn open_list_menu(&mut self, app: AppEntry, at: Point<Pixels>, cx: &mut Context<Self>) {
+        self.open_menu_with(app, at, false, true, cx);
+    }
+
+    fn open_menu_with(&mut self, app: AppEntry, at: Point<Pixels>, in_folder: bool, listed: bool, cx: &mut Context<Self>) {
         if !self.live() {
             return;
         }
+        self.list_group_menu = None;
         self.power = PowerMenu::Closed;
         self.app_hi = 0;
         let id = app.id.clone();
+        let in_list_folder = listed && self.library.folder_of(&id).is_some();
+        if let Some(path) = startlist::shortcut_path(&id) {
+            self.app_menu = Some(AppMenu { app, at, location: Some(path.to_path_buf()), can_pin_dock: false, pinned_dock: false, in_folder: false, listed, in_list_folder });
+            cx.notify();
+            return;
+        }
         let a = app.clone();
         let pinned_dock = self.detail.loaded
             && matches!(
@@ -1145,7 +1263,7 @@ impl StartView {
                 Some(Entry::Item(Item { target: Target::App { id: sel, .. }, .. })) if sel.eq_ignore_ascii_case(&id)
             )
             && self.detail.pinned_dock;
-        self.app_menu = Some(AppMenu { app, at, location: None, can_pin_dock: true, pinned_dock, in_folder });
+        self.app_menu = Some(AppMenu { app, at, location: None, can_pin_dock: true, pinned_dock, in_folder, listed, in_list_folder });
         cx.spawn(async move |this, cx| {
             let (loc, (can_pin_dock, pinned_dock)) = cx
                 .background_executor()
@@ -1167,7 +1285,7 @@ impl StartView {
     }
 
     /// A row of the app menu was chosen (clicked, or Enter on it).
-    fn app_menu_do(&mut self, item: AppMenuItem, cx: &mut Context<Self>) {
+    fn app_menu_do(&mut self, item: AppMenuItem, window: &mut Window, cx: &mut Context<Self>) {
         if !self.live() {
             return;
         }
@@ -1205,6 +1323,9 @@ impl StartView {
             }
             AppMenuItem::Admin => self.launch_app_as_admin(m.app, cx),
             AppMenuItem::OutOfFolder => self.take_out_of_folder(&m.app, cx),
+            AppMenuItem::MoveToListFolder => self.edit_list_folder(m.app.id, window, cx),
+            AppMenuItem::OutOfListFolder => self.change_library(cx, |library| library.move_to(&m.app.id, None)),
+            AppMenuItem::HideListApp | AppMenuItem::RemoveListShortcut => self.change_library(cx, |library| startlist::remove(library, &m.app.id)),
             AppMenuItem::Location => {
                 if let Some(p) = m.location {
                     self.show_app_location(p, cx);
@@ -1214,6 +1335,33 @@ impl StartView {
         }
         self.quiet();
         cx.notify();
+    }
+
+    fn item_menu_do(&mut self, action: ItemMenuAction, window: &mut Window, cx: &mut Context<Self>) {
+        if let ItemMenuAction::App(item) = action {
+            self.app_menu_do(item, window, cx);
+            return;
+        }
+        if !self.live() {
+            return;
+        }
+        let Some(menu) = self.list_group_menu.take() else { return };
+        match action {
+            ItemMenuAction::ToggleGroup => self.toggle_list_folder(menu.folder, cx),
+            ItemMenuAction::RenameGroup => self.edit_list_folder_name(menu.folder, window, cx),
+            ItemMenuAction::AddGroupShortcut => {
+                if let Some(folder) = self.catalog.folders.get(menu.folder) {
+                    self.add_start_shortcut(Some(folder.name.clone()), cx);
+                }
+            }
+            ItemMenuAction::App(_) => unreachable!(),
+        }
+        self.quiet();
+        cx.notify();
+    }
+
+    fn list_menu_anchor() -> Point<Pixels> {
+        point(px(PAD + 80.0), px(RESULTS_TOP + page::HEAD_H + PANEL_H / 4.0))
     }
 
     /// Where the app menu opens for the keyboard (Menu key, Shift+F10): by the thing the cursor is on, in the panel's coordinates.
@@ -1239,8 +1387,8 @@ impl StartView {
             }
             // (a recommended entry is a document: it has no app menu)
             (_, _, Some(Cursor::App(j))) => {
-                let app = self.apps.get(j).cloned()?;
-                Some((app, point(px(PAD + 80.0), px(RESULTS_TOP + page::HEAD_H + PANEL_H / 4.0))))
+                let app = self.list_app(j).cloned()?;
+                Some((app, Self::list_menu_anchor()))
             }
             _ => None,
         }
@@ -1252,6 +1400,13 @@ impl StartView {
             return;
         }
         if self.query.trim().is_empty() {
+            if self.show_hidden_apps {
+                if how == How::Open && let Some(Cursor::App(j)) = self.cursor && let Some(app) = self.list_app(j) {
+                    let id = app.id.clone();
+                    self.change_library(cx, |library| library.restore(&id));
+                }
+                return;
+            }
             let app = match (self.page, self.spot, self.cursor) {
                 (Page::Home, Some(Spot::Pin(i)), _) if self.folder_at(i).is_some() => {
                     self.open_folder(i, cx);
@@ -1262,7 +1417,16 @@ impl StartView {
                     self.activate_rec(j, how, cx);
                     None
                 }
-                (_, _, Some(Cursor::App(j))) => self.apps.get(j).cloned(),
+                (_, _, Some(Cursor::App(j))) => {
+                    if let Some(&startlist::Item::Folder(folder)) = self.current_list().items.get(j) {
+                        if how == How::Open {
+                            self.toggle_list_folder(folder, cx);
+                        }
+                        None
+                    } else {
+                        self.list_app(j).cloned()
+                    }
+                }
                 _ => None,
             };
             if let Some(app) = app {
@@ -1336,6 +1500,10 @@ impl StartView {
         match how {
             How::Open => self.launch_app(app, cx),
             How::ShowInFolder => {
+                if let Some(path) = startlist::shortcut_path(&app.id) {
+                    self.show_app_location(path.to_path_buf(), cx);
+                    return;
+                }
                 // the program's place is found on the shell thread; the panel closes when it is known
                 cx.spawn(async move |this, cx| {
                     let a = app.clone();
@@ -1475,6 +1643,13 @@ impl StartView {
             cx.stop_propagation();
             return;
         }
+        if self.list_folder_edit.is_some() {
+            if key == "escape" {
+                self.close_list_folder_edit(window, cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
         let m = ev.keystroke.modifiers;
         if ev.is_held && key == "enter" {
             cx.stop_propagation();
@@ -1524,12 +1699,11 @@ impl StartView {
             }
             return;
         }
-        if let Some(menu) = &self.app_menu {
-            let items = menu.items();
+        if let Some((_, items)) = self.item_menu_rows() {
             let n = items.len();
             match key {
                 "escape" => {
-                    self.app_menu = None;
+                    self.close_item_menu();
                     cx.stop_propagation();
                     cx.notify();
                 }
@@ -1540,8 +1714,7 @@ impl StartView {
                 }
                 "enter" => {
                     cx.stop_propagation();
-                    let item = items[self.app_hi.min(n - 1)];
-                    self.app_menu_do(item, cx);
+                    self.item_menu_do(items[self.app_hi.min(n - 1)].0, window, cx);
                 }
                 _ => {}
             }
@@ -1572,7 +1745,7 @@ impl StartView {
             cx.stop_propagation();
             return;
         }
-        if !m.control && !m.alt && !m.platform && key == "f4" && self.query.trim().is_empty() && self.overview && self.apps_ready {
+        if !m.control && !m.alt && !m.platform && key == "f4" && self.query.trim().is_empty() && self.list_is_visible() && self.apps_ready {
             self.open_alphabet(window, cx);
             cx.stop_propagation();
             return;
@@ -1588,6 +1761,16 @@ impl StartView {
         }
         let searching = !self.query.trim().is_empty();
         match key {
+            "escape" | "backspace" if !searching && !ev.is_held && self.show_hidden_apps => {
+                self.show_hidden(false, window, cx);
+                cx.stop_propagation();
+            }
+            "f2" if !searching && self.list_is_visible() && !self.show_hidden_apps => {
+                if let Some(folder) = self.selected_list_folder() {
+                    self.edit_list_folder_name(folder, window, cx);
+                    cx.stop_propagation();
+                }
+            }
             "escape" => {
                 cx.stop_propagation();
                 match page::escape(self.page, self.query.is_empty()) {
@@ -1606,10 +1789,16 @@ impl StartView {
                 cx.stop_propagation();
                 self.set_page(Page::Home, window, cx);
             }
-            "menu" | "f10" if key == "menu" || m.shift => {
+            "menu" | "f10" if !self.show_hidden_apps && (key == "menu" || m.shift) => {
                 cx.stop_propagation();
-                if let Some((app, at)) = self.keyboard_menu_target() {
-                    self.open_menu(app, at, cx);
+                if !searching && let Some(folder) = self.selected_list_folder() {
+                    self.open_list_group_menu(folder, Self::list_menu_anchor(), cx);
+                } else if let Some((app, at)) = self.keyboard_menu_target() {
+                    if !searching && matches!(self.cursor, Some(Cursor::App(_))) {
+                        self.open_list_menu(app, at, cx);
+                    } else {
+                        self.open_menu(app, at, cx);
+                    }
                 }
             }
             "down" | "up" => {
@@ -1645,6 +1834,10 @@ impl StartView {
     /// follows the cursor), on the all-apps page through the list. `field` is where the search field is: the way into the content and
     /// back to the field follows it (`startkeys`).
     fn move_cursor(&mut self, mv: Move, field: FieldAt) {
+        if self.show_hidden_apps {
+            self.move_list_cursor(mv, field);
+            return;
+        }
         if self.overview && self.page == Page::Home {
             if self.cursor == Some(Cursor::App(0)) && mv == Move::Up && !self.pin_cells.is_empty() {
                 let end = page::page_range(self.grid_page, self.layout.per_page, self.pin_cells.len()).end;
@@ -1675,10 +1868,190 @@ impl StartView {
         }
     }
 
+    fn current_list(&self) -> &startlist::List {
+        if self.show_hidden_apps {
+            return &self.catalog.hidden;
+        }
+        self.expanded_list.as_ref().unwrap_or(&self.catalog.root)
+    }
+
+    fn list_app(&self, i: usize) -> Option<&AppEntry> {
+        match self.current_list().items.get(i)? {
+            startlist::Item::App(j) | startlist::Item::ChildApp(j) => self.apps.get(*j),
+            startlist::Item::Folder(_) => None,
+        }
+    }
+
+    fn selected_list_folder(&self) -> Option<usize> {
+        let Some(Cursor::App(i)) = self.cursor else { return None };
+        match self.current_list().items.get(i) {
+            Some(startlist::Item::Folder(folder)) => Some(*folder),
+            _ => None,
+        }
+    }
+
+    fn rebuild_expanded_list(&mut self) {
+        self.expanded_list = (!self.expanded_groups.is_empty()).then(|| self.catalog.expanded_list(&self.expanded_groups));
+    }
+
+    fn toggle_list_folder(&mut self, i: usize, cx: &mut Context<Self>) {
+        if !self.live() {
+            return;
+        }
+        let Some(folder) = self.catalog.folders.get(i) else { return };
+        if !self.expanded_groups.remove(&folder.name) {
+            self.expanded_groups.insert(folder.name.clone());
+        }
+        self.rebuild_expanded_list();
+        self.spot = None;
+        self.cursor = self.current_list().items.iter().position(|item| *item == startlist::Item::Folder(i)).map(Cursor::App);
+        cx.notify();
+    }
+
+    fn edit_list_folder(&mut self, app_id: String, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.library.folder_of(&app_id).unwrap_or_default().to_owned();
+        self.begin_list_edit(ListEditKind::MoveApp(app_id), name, window, cx);
+    }
+
+    fn edit_list_folder_name(&mut self, folder: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.live() {
+            return;
+        }
+        if let Some(f) = self.catalog.folders.get(folder) {
+            let name = f.name.clone();
+            self.begin_list_edit(ListEditKind::RenameGroup(name.clone()), name, window, cx);
+        }
+    }
+
+    fn begin_list_edit(&mut self, kind: ListEditKind, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        let input = cx.new(|cx| InputState::new(window, cx).default_value(name).placeholder(t!("Grup adı")));
+        let sub = cx.subscribe_in(&input, window, |this: &mut Self, _, event: &InputEvent, window, cx| {
+            if let InputEvent::PressEnter { .. } = event {
+                this.commit_list_folder(window, cx);
+            }
+        });
+        input.update(cx, |state, cx| state.focus(window, cx));
+        self.list_folder_edit = Some(ListFolderEdit { kind, input, _sub: sub });
+        cx.notify();
+    }
+
+    fn commit_list_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(edit) = &self.list_folder_edit else { return };
+        let name = edit.input.read(cx).value().trim().to_owned();
+        if name.is_empty() {
+            self.say(t!("Grup adı gerekli."), cx);
+            return;
+        }
+        match &edit.kind {
+            ListEditKind::MoveApp(id) => {
+                let id = id.clone();
+                self.close_list_folder_edit(window, cx);
+                self.change_library(cx, |library| library.move_to(&id, Some(&name)));
+            }
+            ListEditKind::RenameGroup(old) => {
+                let mut library = cx.global::<Settings>().start_library.clone();
+                if !library.rename(old, &name) {
+                    self.say(t!("Bu adda bir öğe zaten var. Başka bir ad deneyin."), cx);
+                    return;
+                }
+                if self.expanded_groups.remove(old) {
+                    self.expanded_groups.insert(name.clone());
+                }
+                if let Some(folder) = self.catalog.folders.iter_mut().find(|f| f.name == *old) {
+                    folder.name = name;
+                }
+                self.close_list_folder_edit(window, cx);
+                self.change_library(cx, |layout| *layout = library);
+            }
+        }
+    }
+
+    fn close_list_folder_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.list_folder_edit = None;
+        self.notice = None;
+        self.focus_field(window, cx);
+        cx.notify();
+    }
+
+    fn change_library(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut startlist::Library)) {
+        crate::settings::update(cx, |s| change(&mut s.start_library));
+        self.load_data(cx);
+    }
+
+    fn import_windows_groups(&mut self, cx: &mut Context<Self>) {
+        if !self.apps_ready || self.importing_groups || cx.global::<Settings>().start_library.initialized {
+            return;
+        }
+        let Some(apps) = self.source.clone() else { return };
+        self.importing_groups = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let defaults = cx.background_executor().spawn(async move {
+                rf_win::dock::startdrag::default_folders(&apps)
+            }).await;
+            let _ = this.update(cx, |me, cx| {
+                me.importing_groups = false;
+                if cx.global::<Settings>().start_library.initialized {
+                    cx.notify();
+                    return;
+                }
+                if defaults.is_empty() {
+                    me.say(t!("İçe aktarılacak Windows Başlat klasörü bulunamadı."), cx);
+                    return;
+                }
+                // Apply to the current layout, including any edits made while the worker was reading Windows.
+                me.change_library(cx, |library| library.import_windows_folders(defaults));
+                me.say(t!("Windows Başlat klasörleri içe aktarıldı."), cx);
+            });
+        }).detach();
+    }
+
+    fn show_hidden(&mut self, show: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_hidden_apps = show;
+        self.alphabet = None;
+        self.spot = None;
+        self.cursor = None;
+        self.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
+        self.focus_field(window, cx);
+        cx.notify();
+    }
+
+    fn add_start_shortcut(&mut self, folder: Option<String>, cx: &mut Context<Self>) {
+        if !self.live() || self.picking_start_shortcut {
+            return;
+        }
+        let Some(owner) = super::panel::start_hwnd(cx) else { return };
+        let (tx, rx) = futures::channel::oneshot::channel();
+        let title = t!("Başlat kısayolu ekle…").to_owned();
+        let label = t!("Programlar ve kısayollar").to_owned();
+        self.picking_start_shortcut = true;
+        rf_win::sta::run_menu(move |_| {
+            let hwnd = windows::Win32::Foundation::HWND(owner as _);
+            let pick = rf_win::dialogs::Pick::File { filters: &[(&label, "*.exe;*.lnk")] };
+            let path = rf_win::dialogs::pick(hwnd, &title, pick).filter(|path| path.is_file());
+            let _ = tx.send(path);
+        });
+        cx.spawn(async move |this, cx| {
+            let path = rx.await.ok().flatten();
+            let _ = this.update(cx, |me, cx| {
+                me.picking_start_shortcut = false;
+                if let Some(path) = path {
+                    let mut library = cx.global::<Settings>().start_library.clone();
+                    if startlist::add_shortcut(&mut library, path, folder.as_deref()) {
+                        me.change_library(cx, |layout| *layout = library);
+                    } else {
+                        me.say(t!("Bu kısayol zaten ekli veya geçerli değil."), cx);
+                    }
+                }
+                cx.notify();
+            });
+        }).detach();
+    }
+
     fn move_list_cursor(&mut self, mv: Move, field: FieldAt) {
-        self.cursor = startkeys::list_step(field, self.cursor, mv, self.apps.len(), self.nearest_app_to_field());
+        self.cursor = startkeys::list_step(field, self.cursor, mv, self.current_list().items.len(), self.nearest_app_to_field());
         if let Some(Cursor::App(j)) = self.cursor
-            && let Some(row) = startlist::row_of_app(&self.rows, j)
+            && let Some(row) = startlist::row_of_app(&self.current_list().rows, j)
         {
             self.list_scroll.scroll_to_item(row, ScrollStrategy::Nearest);
         }
@@ -1690,7 +2063,7 @@ impl StartView {
         let state = self.list_scroll.0.borrow();
         // (`last_item_size.item` is the list's own box as the last layout saw it)
         let viewport = state.last_item_size?.item.height;
-        startlist::last_visible_app(&self.rows, -f32::from(state.base_handle.offset().y), f32::from(viewport), ROW_H)
+        startlist::last_visible_app(&self.current_list().rows, -f32::from(state.base_handle.offset().y), f32::from(viewport), ROW_H)
     }
 
     /// Shows a page ("Tümü", "Geri", Escape, Backspace). The keyboard goes to the field; the all-apps list starts at its top.
@@ -1699,10 +2072,11 @@ impl StartView {
             return;
         }
         self.page = to;
+        self.show_hidden_apps = false;
         self.alphabet = None;
         self.spot = None;
         self.cursor = None;
-        self.app_menu = None;
+        self.close_item_menu();
         self.folder = None;
         if to == Page::All {
             self.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
@@ -1711,11 +2085,15 @@ impl StartView {
         cx.notify();
     }
 
+    fn list_is_visible(&self) -> bool {
+        self.page == Page::All || self.overview || self.show_hidden_apps
+    }
+
     fn open_alphabet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.overview || !self.live() || !self.apps_ready {
+        if !self.list_is_visible() || !self.live() || !self.apps_ready {
             return;
         }
-        let cells = startlist::jump_index(&self.rows, self.turkish);
+        let cells = startlist::jump_index(&self.current_list().rows, self.turkish);
         self.alphabet = Some(cells.iter().position(|(_, row)| row.is_some()).unwrap_or(0));
         self.focus_field(window, cx);
         cx.notify();
@@ -1728,18 +2106,18 @@ impl StartView {
     }
 
     fn jump_to_header(&mut self, row: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.live() || !matches!(self.rows.get(row), Some(Row::Header(_))) {
+        if !self.live() || !matches!(self.current_list().rows.get(row), Some(Row::Header(_))) {
             return;
         }
         self.spot = None;
-        self.cursor = match self.rows.get(row + 1) { Some(Row::App(i)) => Some(Cursor::App(*i)), _ => None };
+        self.cursor = match self.current_list().rows.get(row + 1) { Some(Row::App(i)) => Some(Cursor::App(*i)), _ => None };
         self.close_alphabet(window, cx);
         self.list_scroll.scroll_to_item_strict(row, ScrollStrategy::Top);
     }
 
     fn alphabet_key(&mut self, key: &str, shift: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(at) = self.alphabet else { return false };
-        let cells = startlist::jump_index(&self.rows, self.turkish);
+        let cells = startlist::jump_index(&self.current_list().rows, self.turkish);
         let step = match key {
             "escape" | "backspace" | "f4" => {
                 self.close_alphabet(window, cx);
@@ -1810,7 +2188,8 @@ impl StartView {
     }
 
     fn app_picture(&mut self, app: &AppEntry, logical: f32, pal: Palette, cx: &mut Context<Self>) -> AnyElement {
-        self.picture(format!("app:{}", app.id), IconSource::Packaged(app.id.clone()), &app.name, logical, pal, cx)
+        let source = startlist::shortcut_path(&app.id).map_or_else(|| IconSource::Packaged(app.id.clone()), |path| IconSource::File(path.to_path_buf()));
+        self.picture(format!("app:{}", app.id), source, &app.name, logical, pal, cx)
     }
 }
 
@@ -1856,11 +2235,13 @@ impl Render for StartView {
         let theme = theme_of(pal);
         self.page_button_drawn = page::page_button_shown(searching, self.apps_ready);
 
-        let body = if searching {
+        let body = if self.list_folder_edit.is_some() {
+            self.render_list_folder_edit(pal, theme, cx)
+        } else if searching {
             self.render_results(pal, theme, cx)
         } else if self.alphabet.is_some() {
             self.render_alphabet(pal, theme, cx)
-        } else if self.page == Page::Home {
+        } else if self.page == Page::Home && !self.show_hidden_apps {
             self.render_home(pal, theme, window, cx)
         } else {
             self.render_all(pal, theme, cx)
@@ -1915,7 +2296,11 @@ impl Render for StartView {
             .text_size(px(13.))
             .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| this.on_key(ev, window, cx)))
             // a click anywhere in the panel leaves the keyboard in the field: typing goes there wherever the click was
-            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.focus_field(window, cx)))
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                if this.list_folder_edit.is_none() {
+                    this.focus_field(window, cx);
+                }
+            }))
             .children(wash)
             .child(div().absolute().top_0().left_0().right_0().bottom(px(extra)).child(content))
             // (the island's row is in the part the content leaves; the menus and their backdrops come after it, over all of it)
@@ -2116,6 +2501,43 @@ impl StartView {
             .into_any_element()
     }
 
+    fn item_menu_rows(&self) -> Option<(Point<Pixels>, Vec<ItemMenuRow>)> {
+        if let Some(m) = &self.list_group_menu {
+            let folder = self.catalog.folders.get(m.folder)?;
+            let (icon, label) = if self.expanded_groups.contains(&folder.name) {
+                (L::ChevronUp, t!("Küçült"))
+            } else {
+                (L::ChevronDown, t!("Genişlet"))
+            };
+            return Some((m.at, vec![
+                (ItemMenuAction::ToggleGroup, icon, label),
+                (ItemMenuAction::RenameGroup, L::Pencil, t!("Yeniden adlandır")),
+                (ItemMenuAction::AddGroupShortcut, L::Plus, t!("Başlat kısayolu ekle…")),
+            ]));
+        }
+        let m = self.app_menu.as_ref()?;
+        let pinned = self.pins.is_pinned(&m.app.id);
+        let dock_pinned = m.pinned_dock;
+        let label_of = |it: AppMenuItem| match it {
+            AppMenuItem::Pin if pinned => (L::PinOff, t!("Sabitlemeyi kaldır")),
+            AppMenuItem::Pin => (L::Pin, t!("Başlat'a sabitle")),
+            AppMenuItem::PinDock if dock_pinned => (L::PinOff, t!("Dock'tan kaldır")),
+            AppMenuItem::PinDock => (L::Pin, t!("Dock'a sabitle")),
+            AppMenuItem::Admin => (L::ShieldCheck, t!("Yönetici olarak çalıştır")),
+            AppMenuItem::Location => (L::FolderOpen, t!("Dosya konumunu aç")),
+            AppMenuItem::OutOfFolder | AppMenuItem::OutOfListFolder => (L::LogOut, t!("Klasörden çıkar")),
+            AppMenuItem::MoveToListFolder => (L::FolderOpen, t!("Klasöre taşı…")),
+            AppMenuItem::HideListApp => (L::EyeOff, t!("Tüm uygulamalardan gizle")),
+            AppMenuItem::RemoveListShortcut => (L::X, t!("Başlat kısayolunu kaldır")),
+            AppMenuItem::DesktopShortcut => (L::Link, t!("Masaüstünde kısayol oluştur")),
+        };
+        let rows = m.items().into_iter().map(|it| {
+            let (icon, label) = label_of(it);
+            (ItemMenuAction::App(it), icon, label)
+        }).collect();
+        Some((m.at, rows))
+    }
+
     /// The power menu and the app menu, drawn over the panel with a backdrop that closes them. They are placed from the panel's real
     /// size (its window is shorter than the design size on a small screen), the power menu from the bottom edge.
     fn render_overlays(&mut self, pal: Palette, window: &Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -2164,25 +2586,12 @@ impl StartView {
         // ---- the open folder (under the app menu, which an app in it opens)
         out.extend(self.render_folder(pal, view_w, view_h, cx));
 
-        // ---- the app menu
-        if let Some(m) = &self.app_menu {
-            let pinned = self.pins.is_pinned(&m.app.id);
-            let dock_pinned = m.pinned_dock;
-            let items = m.items();
-            let label_of = |it: AppMenuItem| match it {
-                AppMenuItem::Pin if pinned => (L::PinOff, t!("Sabitlemeyi kaldır")),
-                AppMenuItem::Pin => (L::Pin, t!("Başlat'a sabitle")),
-                AppMenuItem::PinDock if dock_pinned => (L::PinOff, t!("Dock'tan kaldır")),
-                AppMenuItem::PinDock => (L::Pin, t!("Dock'a sabitle")),
-                AppMenuItem::Admin => (L::ShieldCheck, t!("Yönetici olarak çalıştır")),
-                AppMenuItem::Location => (L::FolderOpen, t!("Dosya konumunu aç")),
-                AppMenuItem::OutOfFolder => (L::LogOut, t!("Klasörden çıkar")),
-                AppMenuItem::DesktopShortcut => (L::Link, t!("Masaüstünde kısayol oluştur")),
-            };
-            let menu_w = fit_w(&items.iter().map(|&it| label_of(it).1).collect::<Vec<_>>(), MENU_W);
+        // ---- the app or list group menu
+        if let Some((at, items)) = self.item_menu_rows() {
+            let menu_w = fit_w(&items.iter().map(|item| item.2).collect::<Vec<_>>(), MENU_W);
             let h = items.len() as f32 * MENU_ROW + 12.0;
-            let x = f32::from(m.at.x).min(view_w - menu_w - 8.0).max(8.0);
-            let y = f32::from(m.at.y).min(view_h - h - 8.0).max(8.0);
+            let x = f32::from(at.x).min(view_w - menu_w - 8.0).max(8.0);
+            let y = f32::from(at.y).min(view_h - h - 8.0).max(8.0);
             let hi = self.app_hi.min(items.len().saturating_sub(1));
             out.push(backdrop(cx).into_any_element());
             let mut col = v_flex()
@@ -2198,9 +2607,8 @@ impl StartView {
                 .border_color(border)
                 .shadow_lg()
                 .occlude();
-            for (i, it) in items.into_iter().enumerate() {
-                let (icon, label) = label_of(it);
-                col = col.child(item(("m", i), icon, label, i == hi).on_click(cx.listener(move |this, _, _, cx| this.app_menu_do(it, cx))));
+            for (i, (action, icon, label)) in items.into_iter().enumerate() {
+                col = col.child(item(("m", i), icon, label, i == hi).on_click(cx.listener(move |this, _, window, cx| this.item_menu_do(action, window, cx))));
             }
             out.push(col.into_any_element());
         }
@@ -2294,7 +2702,7 @@ impl StartView {
 /// A mouse press outside a menu or the question: it goes away (and the click is not passed on to what lies under it).
 fn dismiss_listener(cx: &mut Context<StartView>) -> impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static {
     cx.listener(|this: &mut StartView, _: &MouseDownEvent, _, cx| {
-        this.app_menu = None;
+        this.close_item_menu();
         this.quiet();
         this.set_power(PowerMenu::Closed, cx);
         cx.stop_propagation();
@@ -2346,7 +2754,7 @@ mod tests {
     }
 
     fn menu(location: Option<&str>) -> AppMenu {
-        AppMenu { app: rf_win::apps::App { name: "Paint".into(), id: "p!App".into() }, at: gpui::point(gpui::px(0.), gpui::px(0.)), location: location.map(Into::into), can_pin_dock: true, pinned_dock: false, in_folder: false }
+        AppMenu { app: rf_win::apps::App { name: "Paint".into(), id: "p!App".into() }, at: gpui::point(gpui::px(0.), gpui::px(0.)), location: location.map(Into::into), can_pin_dock: true, pinned_dock: false, in_folder: false, listed: false, in_list_folder: false }
     }
 
     /// The field in the island's row shows the word the island's own field shows (a long sentence was cut mid-word in the 220 unit pill:
@@ -2359,6 +2767,20 @@ mod tests {
         let room = crate::dock::plan::SEARCH_TEXT_ROOM;
         assert!(placeholder_for(FieldAt::Bottom).chars().count() as f32 * 14.0 <= room);
         assert!(t!("Uygulama, dosya ya da web'de ara").chars().count() as f32 * 7.0 > room, "the sentence needs more than the room even at 7 units a letter");
+    }
+
+    #[test]
+    fn only_all_apps_rows_offer_all_apps_folder_actions() {
+        let mut m = menu(None);
+        assert!(!m.items().contains(&AppMenuItem::MoveToListFolder));
+        m.listed = true;
+        assert!(m.items().contains(&AppMenuItem::MoveToListFolder));
+        assert!(!m.items().contains(&AppMenuItem::OutOfListFolder));
+        assert!(m.items().contains(&AppMenuItem::HideListApp));
+        assert!(!m.items().contains(&AppMenuItem::RemoveListShortcut));
+        m.in_list_folder = true;
+        assert!(m.items().contains(&AppMenuItem::OutOfListFolder));
+        assert!(!m.items().contains(&AppMenuItem::OutOfFolder));
     }
 
     #[test]

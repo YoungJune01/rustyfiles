@@ -753,6 +753,65 @@ pub fn shortcut_of(app: &App) -> Option<PathBuf> {
     confirmed_shortcut(app, files)
 }
 
+// All apps is one folder level deep: the first directory under Programs owns even an app in a nested directory.
+fn programs_group<'a>(roots: &[PathBuf], link: &'a Path) -> Option<&'a str> {
+    let mut parts = roots.iter().find_map(|root| link.strip_prefix(root).ok())?.components();
+    let name = parts.next()?.as_os_str().to_str()?;
+    parts.next().map(|_| name)
+}
+
+/// Windows' default All apps groups, without adding any entries or changing the shortcuts. Call from a worker thread.
+pub fn default_folders(apps: &[App]) -> super::startlist::Assignments {
+    let roots = start_menu_dirs();
+    let mut files = Vec::new();
+    for root in &roots {
+        collect_shortcuts(root, 4, &mut files);
+    }
+    let mut counts = std::collections::HashMap::new();
+    for app in apps {
+        *counts.entry(fold(&app.name)).or_insert(0usize) += 1;
+    }
+    let mut ambiguous = Vec::new();
+    let mut folders: super::startlist::Assignments = apps.iter().filter_map(|app| {
+        let id = Path::new(&app.id);
+        let link = if id.is_absolute() && id.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk")) {
+            // AppsFolder has not picked the shortcut up yet, so the app ID is already its path.
+            id.to_path_buf()
+        } else {
+            if looks_packaged(&app.id) {
+                return None;
+            }
+            let matches = name_matches(&files, &app.name);
+            if !matches.iter().any(|link| programs_group(&roots, link).is_some()) {
+                return None;
+            }
+            if matches.len() == 1 && counts.get(&fold(&app.name)) == Some(&1) {
+                matches.into_iter().next()?
+            } else {
+                // Two vendors can use the same shortcut name (issue 2889). Only put the app in a folder once its target agrees.
+                ambiguous.push(app.clone());
+                return None;
+            }
+        };
+        Some((app.id.to_lowercase(), programs_group(&roots, &link)?.to_owned()))
+    }).collect();
+    // One deadline for all ambiguous names, so a stalled shell does not delay Start once per app.
+    if !ambiguous.is_empty()
+        && let Some(confirmed) = crate::sta::call(Duration::from_secs(3), move || {
+            ambiguous.iter().filter_map(|app| {
+                let parsing = app.parsing();
+                let target = super::startapps::target_of(&parsing)?;
+                let args = crate::apps_direct::arguments_of(&parsing).unwrap_or_default();
+                let link = pick_confirmed(&files, &app.name, &target, &args, |p| crate::shortcut::resolve(p).ok().map(|i| (i.target, i.args)))?;
+                Some((app.id.to_lowercase(), programs_group(&roots, &link)?.to_owned()))
+            }).collect::<Vec<_>>()
+        })
+    {
+        folders.extend(confirmed);
+    }
+    folders
+}
+
 /// The shortcut confirmed by its target for an app whose name matches none or several Start menu shortcuts (issue 2889). The
 /// shell thread reads the app target and the shortcut targets. `None` when the shell does not answer or nothing starts the
 /// app program. Blocks: a worker thread.
@@ -1080,6 +1139,16 @@ mod folder_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn programs_groups_merge_roots_and_do_not_name_root_shortcuts() {
+        let roots = [PathBuf::from(r"C:\Common\Programs"), PathBuf::from(r"C:\User\Programs")];
+        assert_eq!(programs_group(&roots, Path::new(r"C:\Common\Programs\Vendor\One.lnk")), Some("Vendor"));
+        assert_eq!(programs_group(&roots, Path::new(r"C:\User\Programs\Vendor\Extras\Two.lnk")), Some("Vendor"));
+        assert_eq!(programs_group(&roots, Path::new(r"C:\User\Programs\Root.lnk")), None);
+        assert_eq!(programs_group(&roots, Path::new(r"C:\Other\Vendor\Unrelated.lnk")), None);
+    }
+
     use crate::dock::model::IconSource;
 
     #[test]

@@ -3,6 +3,9 @@
 //! list. Pure: names in, rows out.
 
 use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
+
+pub use rf_core::start_library::{Assignments, Library};
 
 use crate::apps::App;
 
@@ -106,16 +109,20 @@ fn upper(c: char, turkish: bool) -> char {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Row {
     Header(String),
-    /// An app: its index in the sorted list.
+    /// A selectable entry: its index in the sorted list (an app or a folder in a `Catalog`).
     App(usize),
 }
 
 /// The rows for apps that are already sorted: a header before the first app of each letter.
 pub fn rows(sorted: &[App], turkish: bool) -> Vec<Row> {
-    let mut out = Vec::with_capacity(sorted.len() + 32);
+    rows_for(sorted.iter().map(|a| a.name.as_str()), turkish)
+}
+
+fn rows_for(names: impl Iterator<Item = impl AsRef<str>>, turkish: bool) -> Vec<Row> {
+    let mut out = Vec::with_capacity(names.size_hint().0 + 32);
     let mut last: Option<String> = None;
-    for (i, a) in sorted.iter().enumerate() {
-        let h = header_of(&a.name, turkish);
+    for (i, name) in names.enumerate() {
+        let h = header_of(name.as_ref(), turkish);
         if last.as_ref() != Some(&h) {
             out.push(Row::Header(h.clone()));
             last = Some(h);
@@ -123,6 +130,144 @@ pub fn rows(sorted: &[App], turkish: bool) -> Vec<Row> {
         out.push(Row::App(i));
     }
     out
+}
+
+const SHORTCUT_ID: &str = "rustyfiles-start-file:";
+
+fn valid_shortcut(path: &std::path::Path) -> bool {
+    path.is_absolute() && path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe") || ext.eq_ignore_ascii_case("lnk"))
+}
+
+/// An All apps entry supplied by the user rather than AppsFolder. Nothing is copied into Windows Start.
+pub fn shortcut_path(id: &str) -> Option<&std::path::Path> {
+    let path = std::path::Path::new(id.strip_prefix(SHORTCUT_ID)?);
+    valid_shortcut(path).then_some(path)
+}
+
+pub fn add_shortcut(library: &mut Library, path: std::path::PathBuf, folder: Option<&str>) -> bool {
+    if !valid_shortcut(&path) || library.shortcuts.iter().any(|p| crate::apps_direct::same_target(p, &path)) {
+        return false;
+    }
+    if let Some(folder) = folder {
+        library.move_to(&format!("{SHORTCUT_ID}{}", path.display()), Some(folder));
+    }
+    library.shortcuts.push(path);
+    true
+}
+
+pub fn remove(library: &mut Library, id: &str) {
+    if let Some(path) = shortcut_path(id) {
+        library.shortcuts.retain(|p| !crate::apps_direct::same_target(p, path));
+        library.folders.remove(&id.to_lowercase());
+    } else {
+        library.hide(id);
+    }
+}
+
+pub fn shortcuts(library: &Library) -> impl Iterator<Item = App> + '_ {
+    library.shortcuts.iter().filter(|p| valid_shortcut(p)).filter_map(|p| {
+        let name = p.file_stem()?.to_string_lossy().into_owned();
+        Some(App { name, id: format!("{SHORTCUT_ID}{}", p.display()) })
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Item {
+    App(usize),
+    ChildApp(usize),
+    Folder(usize),
+}
+
+#[derive(Default)]
+pub struct List {
+    pub items: Vec<Item>,
+    pub rows: Vec<Row>,
+}
+
+pub struct Folder {
+    pub name: String,
+    pub list: List,
+}
+
+#[derive(Default)]
+pub struct Catalog {
+    pub root: List,
+    pub hidden: List,
+    pub folders: Vec<Folder>,
+}
+
+impl Catalog {
+    /// Inserts open groups' apps after their folder rows. Only the root supplies letter headers,
+    /// so the alphabet jumps to sections of the main list, not to each group's contents.
+    pub fn expanded_list(&self, expanded: &HashSet<String>) -> List {
+        let mut list = List::default();
+        for row in &self.root.rows {
+            match row {
+                Row::Header(_) => list.rows.push(row.clone()),
+                Row::App(i) => {
+                    let item = self.root.items[*i];
+                    list.push(item);
+                    if let Item::Folder(i) = item {
+                        let folder = &self.folders[i];
+                        if expanded.contains(&folder.name) {
+                            for &item in &folder.list.items {
+                                if let Item::App(i) = item {
+                                    list.push(Item::ChildApp(i));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        list
+    }
+
+    /// Builds both the rows and the indices the keyboard navigates, on Start's worker.
+    pub fn build(apps: &[App], library: &Library, turkish: bool) -> Self {
+        let mut out = Self::default();
+        let mut by_name = HashMap::new();
+        let mut root = Vec::new();
+        let mut hidden = Vec::new();
+        let mut children: Vec<Vec<_>> = Vec::new();
+        for (i, app) in apps.iter().enumerate() {
+            let row = (Item::App(i), app.name.clone());
+            if library.is_hidden(&app.id) {
+                hidden.push(row);
+            } else if let Some(name) = library.folder_of(&app.id) {
+                let f = *by_name.entry(name.to_lowercase()).or_insert_with(|| {
+                    let f = out.folders.len();
+                    let name = name.to_owned();
+                    out.folders.push(Folder { name: name.clone(), list: List::default() });
+                    children.push(Vec::new());
+                    root.push((Item::Folder(f), name));
+                    f
+                });
+                children[f].push(row);
+            } else {
+                root.push(row);
+            }
+        }
+        out.root = List::from_names(root, turkish);
+        out.hidden = List::from_names(hidden, turkish);
+        for (f, items) in out.folders.iter_mut().zip(children) {
+            f.list = List::from_names(items, turkish);
+        }
+        out
+    }
+}
+
+impl List {
+    fn push(&mut self, item: Item) {
+        self.rows.push(Row::App(self.items.len()));
+        self.items.push(item);
+    }
+
+    fn from_names(mut items: Vec<(Item, String)>, turkish: bool) -> Self {
+        items.sort_by_cached_key(|(_, name)| (key(name, turkish), name.to_lowercase(), name.clone()));
+        let rows = rows_for(items.iter().map(|(_, name)| name.as_str()), turkish);
+        Self { items: items.into_iter().map(|(item, _)| item).collect(), rows }
+    }
 }
 
 /// Index cells point to actual list rows, including the first non-Latin group.
@@ -272,6 +417,109 @@ mod tests {
         let mut a = apps(names);
         sort_apps(&mut a, turkish);
         a.into_iter().map(|x| x.name).collect()
+    }
+
+    #[test]
+    fn a_folder_has_its_own_index_and_taking_out_the_last_app_removes_the_folder() {
+        let apps = apps(&["Paint", "Calculator", "Notepad"]);
+        let mut library = Library::default();
+        library.move_to("ID0", Some(" Tools "));
+        library.move_to("id1", Some("tools"));
+        library.move_to("uninstalled", Some("Stale"));
+        let catalog = Catalog::build(&apps, &library, false);
+        assert_eq!(catalog.root.items, [Item::App(2), Item::Folder(0)]);
+        assert_eq!(catalog.folders.len(), 1);
+        assert_eq!(catalog.folders[0].name, "Tools");
+        assert_eq!(catalog.folders[0].list.items, [Item::App(1), Item::App(0)]);
+        assert!(jump_index(&catalog.root.rows, false).contains(&('T', Some(2))));
+        library.move_to("id1", Some("Utilities"));
+        let moved = Catalog::build(&apps, &library, false);
+        assert_eq!(moved.folders[1].list.items, [Item::App(1)]);
+        library.move_to("ID0", None);
+        library.move_to("id1", None);
+        let catalog = Catalog::build(&apps, &library, false);
+        assert!(catalog.folders.is_empty());
+        assert_eq!(catalog.root.items, [Item::App(1), Item::App(2), Item::App(0)]);
+    }
+
+    #[test]
+    fn expanded_groups_insert_sorted_children_without_adding_index_headers() {
+        let apps = apps(&["Paint", "Calculator", "Notepad", "Terminal", "WordPad"]);
+        let mut library = Library::default();
+        library.move_to("id0", Some("Accessories"));
+        library.move_to("id1", Some("Accessories"));
+        library.move_to("id3", Some("Utilities"));
+        let catalog = Catalog::build(&apps, &library, false);
+        let mut expanded = HashSet::from(["Accessories".to_owned(), "Utilities".to_owned()]);
+        let list = catalog.expanded_list(&expanded);
+        assert_eq!(list.items, [Item::Folder(0), Item::ChildApp(1), Item::ChildApp(0), Item::App(2), Item::Folder(1), Item::ChildApp(3), Item::App(4)]);
+        assert_eq!(list.rows, [Row::Header("A".into()), Row::App(0), Row::App(1), Row::App(2), Row::Header("N".into()), Row::App(3), Row::Header("U".into()), Row::App(4), Row::App(5), Row::Header("W".into()), Row::App(6)]);
+        let index = jump_index(&list.rows, false);
+        assert!(index.contains(&('C', None)));
+        assert!(index.contains(&('U', Some(6))));
+        assert_eq!(row_of_app(&list.rows, 5), Some(8));
+
+        expanded.remove("Accessories");
+        let list = catalog.expanded_list(&expanded);
+        assert_eq!(list.items, [Item::Folder(0), Item::App(2), Item::Folder(1), Item::ChildApp(3), Item::App(4)]);
+        assert!(jump_index(&list.rows, false).contains(&('U', Some(4))));
+        expanded.clear();
+        let list = catalog.expanded_list(&expanded);
+        assert_eq!(list.items, catalog.root.items);
+        assert_eq!(list.rows, catalog.root.rows);
+    }
+
+    #[test]
+    fn imported_groups_are_snapshotted_once_and_keep_previous_edits() {
+        let mut library = Library::default();
+        library.move_to("id1", Some("Custom"));
+        library.move_to("id2", Some("Custom"));
+        library.move_to("id2", None);
+        let before = library.clone();
+        library.import_windows_folders(Assignments::new());
+        assert_eq!(library, before, "an empty scan does not use up the import");
+        library.import_windows_folders(Assignments::from([
+            ("id0".into(), "Windows Tools".into()), ("id1".into(), "Windows Tools".into()), ("id2".into(), "Windows Tools".into()),
+        ]));
+        assert_eq!(library.folder_of("id0"), Some("Windows Tools"));
+        assert_eq!(library.folder_of("id1"), Some("Custom"));
+        assert_eq!(library.folder_of("id2"), None);
+        library.move_to("id0", None);
+        library.import_windows_folders(Assignments::from([("id0".into(), "Changed in Windows".into())]));
+        assert_eq!(library.folder_of("id0"), None);
+    }
+
+    #[test]
+    fn renaming_a_group_updates_hidden_apps_without_merging_folders() {
+        let apps = apps(&["Paint", "Notepad", "Calculator"]);
+        let mut library = Library::default();
+        library.move_to("ID0", Some("Tools"));
+        library.move_to("ID1", Some("tools"));
+        library.move_to("ID2", Some("Other"));
+        remove(&mut library, "ID1");
+        assert!(!library.rename("Tools", "Other"));
+        assert!(library.rename("tools", "My Tools"));
+        let catalog = Catalog::build(&apps, &library, false);
+        assert_eq!(catalog.hidden.items, [Item::App(1)]);
+        assert_eq!(catalog.folders[0].list.items, [Item::App(0)]);
+        library.restore("Id1");
+        assert_eq!(library.folder_of("id1"), Some("My Tools"));
+        assert_eq!(Catalog::build(&apps, &library, false).folders[0].list.items, [Item::App(1), Item::App(0)]);
+    }
+
+    #[test]
+    fn custom_shortcuts_can_be_removed_without_touching_the_file() {
+        let mut library = Library::default();
+        assert!(!add_shortcut(&mut library, r"relative.exe".into(), None));
+        assert!(!add_shortcut(&mut library, r"C:\Tools\manual.txt".into(), None));
+        assert!(add_shortcut(&mut library, r"C:\Tools\Portable.EXE".into(), Some("Tools")));
+        assert!(!add_shortcut(&mut library, r"c:\tools\portable.exe".into(), None));
+        let shortcut = shortcuts(&library).next().unwrap();
+        assert_eq!(shortcut.name, "Portable");
+        assert_eq!(library.folder_of(&shortcut.id), Some("Tools"));
+        remove(&mut library, &shortcut.id);
+        assert!(shortcuts(&library).next().is_none());
+        assert_eq!(library.folder_of(&shortcut.id), None);
     }
 
     #[test]

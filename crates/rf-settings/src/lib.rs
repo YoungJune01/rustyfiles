@@ -2287,6 +2287,9 @@ pub struct Settings {
     pub dock_power_skip_confirmation: bool,
     /// Show pinned apps and the alphabetical list together when Start opens.
     pub dock_start_app_overview: bool,
+    /// Start's own folders, hidden apps and extra shortcuts, independent of the Windows Start folders after the first import.
+    #[serde(alias = "dock_start_library", skip_serializing_if = "rf_core::start_library::Library::is_default")]
+    pub start_library: rf_core::start_library::Library,
     /// The Start panel grows out of the left island: the island's glass widens upwards into the panel and shrinks back into the island
     /// when it closes (`dock/grow_host.rs`). On by default; off: the panel opens above the island as a window of its own, as it always did.
     pub dock_start_grow: bool,
@@ -2891,6 +2894,7 @@ impl Default for Settings {
             dock_start_recommended: true,
             dock_power_skip_confirmation: false,
             dock_start_app_overview: false,
+            start_library: Default::default(),
             // on: the Start panel grows out of the island; the switch on the Dock page turns it off
             dock_start_grow: true,
             dock_start_size: 100,
@@ -3481,7 +3485,15 @@ impl Settings {
     /// mistyped enum) falls back to its default instead of resetting every setting. Only a
     /// TOML syntax error fails.
     pub fn parse_lenient(text: &str) -> Result<Settings, toml::de::Error> {
-        let table: toml::Table = toml::from_str(text)?;
+        let mut table: toml::Table = toml::from_str(text)?;
+        // Take the newest saved layout first if more than one preview wrote this file.
+        if let Some(library @ toml::Value::Table(_)) = table.remove("dock_start_library") {
+            table.entry("start_library").or_insert(library);
+        }
+        // Preserve assignments made before Start owned the whole layout, including explicit moves to the root.
+        if let Some(folders @ toml::Value::Table(_)) = table.remove("dock_start_app_folders") {
+            table.entry("start_library").or_insert_with(|| toml::Value::Table(toml::Table::from_iter([("folders".into(), folders)])));
+        }
         // (before the loop takes the table apart) a file from before the one switch that has the dock on: which parts does it not name?
         let unnamed: Vec<String> = if matches!(table.get("dock_enabled"), Some(toml::Value::Boolean(true))) && !table.contains_key("dock_one_switch") {
             crate::dock_parts::Part::ALL.iter().map(|p| p.field()).filter(|f| !table.contains_key(*f)).map(str::to_string).collect()
@@ -3643,4 +3655,45 @@ pub fn app_dir() -> Option<std::path::PathBuf> {
         return Some(d);
     }
     dirs::config_dir().map(|d| d.join("rustyfiles"))
+}
+
+#[cfg(test)]
+mod start_library_tests {
+    use super::Settings;
+
+    #[test]
+    fn start_library_round_trips_and_keeps_previous_preview_assignments() {
+        let mut settings = Settings::parse_lenient("[dock_start_app_folders]\nkeep = 'Tools'\nput_at_root = ''\n").unwrap();
+        let library = &mut settings.start_library;
+        assert!(!library.initialized);
+        library.import_windows_folders(std::collections::BTreeMap::from([("put_at_root".into(), "Windows".into())]));
+        assert_eq!(library.folder_of("keep"), Some("Tools"));
+        assert_eq!(library.folder_of("put_at_root"), None);
+        library.hide("keep");
+        library.shortcuts.push(r"C:\Tools\Portable.exe".into());
+        let back = Settings::parse_lenient(&toml::to_string_pretty(&settings).unwrap()).unwrap();
+        assert_eq!(back.start_library, settings.start_library);
+    }
+
+    #[test]
+    fn the_previous_start_layout_key_migrates_without_losing_its_state() {
+        let old = Settings::parse_lenient(r"[dock_start_library]
+initialized = true
+hidden = ['hidden-app']
+shortcuts = ['C:\Tools\Portable.exe']
+[dock_start_library.folders]
+keep = 'Tools'
+[dock_start_app_folders]
+keep = 'Old folder'
+").unwrap();
+        assert!(old.start_library.initialized);
+        assert!(old.start_library.is_hidden("Hidden-App"));
+        assert_eq!(old.start_library.folder_of("keep"), Some("Tools"));
+        assert_eq!(old.start_library.shortcuts, [std::path::PathBuf::from(r"C:\Tools\Portable.exe")]);
+        let normalized = toml::Table::try_from(&old).unwrap();
+        assert!(normalized.contains_key("start_library"));
+        assert!(!normalized.contains_key("dock_start_library"));
+        let current = Settings::parse_lenient("[start_library.folders]\nkeep = 'Current'\n[dock_start_library.folders]\nkeep = 'Older'\n").unwrap();
+        assert_eq!(current.start_library.folder_of("keep"), Some("Current"));
+    }
 }
